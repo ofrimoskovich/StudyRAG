@@ -88,14 +88,20 @@ outcomes. Calling code should render its status and user-facing message.
 | invalid | The question is empty or exceeds the configured limit |
 | unavailable | A dependency failed or a generated draft could not be trusted structurally |
 
-The service resolves citation IDs only against the current retrieval results.
-Citation IDs alone do not prove factual correctness, which must be evaluated
+If initializing the service raises `ServiceError` (for example when the index
+or model configuration is missing), the UI should display a friendly
+unavailable message rather than expose the exception.
+
+The service validates retrieval metadata, enforces the calibrated cutoff and
+top-k limit, then resolves citation IDs only against the eligible evidence from
+the current request. Citation IDs alone do not prove factual correctness, which must be evaluated
 against the underlying passages. Generation is responsible for validating the
 inline citation syntax. Index replacement and stale-index detection are
 responsibilities of the index implementation.
 
-The build command loads and chunks the corpus, creates the embeddings, validates
-the entire batch, and calls `Index.replace` once. The index version is a SHA-256
+The build command loads and chunks the corpus, verifies every chunk against
+its originating document and character offsets, validates the complete embedding
+batch, and calls `Index.replace` once. The index version is a SHA-256
 fingerprint of the model tag, chunk settings, passage text and source metadata.
 Record the actual Ollama model digests used for the experiment in the final
 evaluation notes, since model tags can change.
@@ -109,6 +115,10 @@ python -m unittest discover -s tests -v
 # With pytest installed:
 python -m pytest -q
 ```
+
+The offline pipeline test exercises the real application orchestration from
+building an index through evaluation using deterministic dependency doubles.
+It verifies wiring and error handling; it does not measure model quality.
 
 The end-to-end test is opt-in because it uses the real model and database.
 After the remaining components have been merged and the models downloaded, run:
@@ -137,7 +147,9 @@ status, latency, coverage and abstention. The evaluator leaves correctness and
 source-support columns blank for human review. Technical failures are not
 counted as correct abstentions. Record the final active index version, model
 digests, environment and frozen corpus commit alongside the results. The
-evaluation script does not perform calibration on held-out questions.
+evaluation script does not perform calibration on held-out questions. To keep
+the CSV safe to open in a spreadsheet, potentially formula-like text is escaped
+with a leading apostrophe.
 
 ## Current status
 
