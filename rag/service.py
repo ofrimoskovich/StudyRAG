@@ -1,10 +1,13 @@
 """Coordinate a single RAG request using the shared contracts."""
 
-from math import isfinite
+import logging
 from time import monotonic_ns
-from unicodedata import category
 
 from .contracts import Draft, Generator, Hit, Result, Retriever, ServiceError, Settings, Status
+
+from .validation import finite_number, has_visible_text, valid_text, validate_chunk
+
+logger = logging.getLogger(__name__)
 
 NO_EVIDENCE = "לא מצאתי מספיק מידע במאגר. נסי לשאול על אחד מנושאי הקורס."
 UNAVAILABLE = "השירות אינו זמין כרגע. נסי שוב בעוד רגע."
@@ -15,21 +18,49 @@ def validate_question(raw: str, limit: int) -> str:
     if not isinstance(raw, str):
         raise ValueError("יש להזין שאלה כטקסט.")
     question = raw.strip()
-    if not question or all(ch.isspace() or category(ch) in {"Cf", "Cc"} for ch in question):
+    if not has_visible_text(question):
         raise ValueError("יש להזין שאלה.")
+    if not valid_text(question):
+        raise ValueError("השאלה מכילה תווים לא תקינים.")
     if len(question) > limit:
         raise ValueError(f"השאלה מוגבלת ל-{limit} תווים.")
     return question
 
 
-def resolve_sources(ids: tuple[str, ...], hits: list[Hit]) -> tuple[Hit, ...]:
-    """Resolve only this request's hits, in citation order, without duplicates."""
+def _validated_hits(hits: list[Hit]) -> list[Hit]:
+    """Validate and deduplicate hits; conflicting source identities are errors."""
+    if not isinstance(hits, list):
+        raise ServiceError("Retriever must return a list of hits")
     available: dict[str, Hit] = {}
     for hit in hits:
-        if hit.chunk.chunk_id in available and available[hit.chunk.chunk_id] != hit:
+        if not isinstance(hit, Hit) or not finite_number(hit.score):
+            raise ServiceError("Retriever returned an invalid hit or similarity")
+        # Tolerate small floating-point rounding errors at cosine boundaries.
+        if not -1.000001 <= hit.score <= 1.000001:
+            raise ServiceError("Similarity is outside the cosine range")
+        validate_chunk(hit.chunk)
+        chunk_id = hit.chunk.chunk_id
+        if chunk_id in available and available[chunk_id] != hit:
             raise ServiceError("Conflicting hits for one chunk ID")
-        available[hit.chunk.chunk_id] = hit
+        available[chunk_id] = hit
+    return list(available.values())
 
+
+def prepare_hits(cfg: Settings, hits: list[Hit]) -> list[Hit]:
+    """Enforce the retrieval limit and threshold before passing evidence to generation."""
+    checked = _validated_hits(hits)
+    eligible = [
+        hit for hit in checked
+        if cfg.min_score is None or hit.score >= cfg.min_score
+    ]
+    return sorted(eligible, key=lambda hit: (-hit.score, hit.chunk.chunk_id))[:cfg.top_k]
+
+
+def resolve_sources(ids: tuple[str, ...], hits: list[Hit]) -> tuple[Hit, ...]:
+    """Resolve only this request's hits, in citation order, without duplicates."""
+    available = {hit.chunk.chunk_id: hit for hit in _validated_hits(hits)}
+    if not isinstance(ids, tuple):
+        raise ServiceError("Citation IDs must be a tuple")
     sources: list[Hit] = []
     seen: set[str] = set()
     for source_id in ids:
@@ -58,17 +89,13 @@ class RagService:
         except ValueError as exc:
             return finish("invalid", str(exc))
 
+        stage = "retrieval"
         try:
-            hits = self.retriever.retrieve(cleaned)
-            if not isinstance(hits, list) or any(
-                not isinstance(hit, Hit)
-                or not isinstance(hit.score, (int, float))
-                or not isfinite(hit.score) for hit in hits
-            ):
-                raise ServiceError("Retriever returned invalid hits")
+            hits = prepare_hits(self.cfg, self.retriever.retrieve(cleaned))
             if not hits:
                 return finish("no_evidence", NO_EVIDENCE)
 
+            stage = "generation"
             draft = self.generator.generate(cleaned, list(hits))
             if (
                 not isinstance(draft, Draft)
@@ -79,11 +106,12 @@ class RagService:
             answer = draft.answer.strip()
             if not answer and not draft.source_ids:
                 return finish("no_evidence", NO_EVIDENCE)
-            if not answer or not draft.source_ids:
+            if not valid_text(answer) or not draft.source_ids:
                 raise ServiceError("A non-empty answer requires cited sources")
 
             sources = resolve_sources(draft.source_ids, hits)
             return finish("ok", answer, sources)
-        except ServiceError:
-            # Internal dependency and model errors must not reach the UI.
+        except (ServiceError, OSError) as exc:
+            # Log only the stage and exception type, never question, source or raw model text.
+            logger.debug("StudyRAG request failed during %s (%s)", stage, type(exc).__name__)
             return finish("unavailable", UNAVAILABLE)
