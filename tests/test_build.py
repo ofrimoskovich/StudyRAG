@@ -78,3 +78,46 @@ class BuildTests(unittest.TestCase):
         self.index.replace.side_effect = ServiceError("storage failure")
         with self.assertRaises(ServiceError):
             build_index(self.cfg, Path("knowledge"))
+
+    def test_document_ids_and_source_paths_are_validated_before_chunking(self):
+        for documents in ([self.doc, self.doc], [replace(self.doc, path="/tmp/example")],
+                          [replace(self.doc, path="../example")], [None],
+                          [replace(self.doc, text="\u200b")]):
+            with self.subTest(documents=documents):
+                self.loader.load.return_value = documents
+                with self.assertRaises(ServiceError):
+                    build_index(self.cfg, Path("knowledge"))
+        self.chunker.split_all.assert_not_called()
+        self.index_components.assert_not_called()
+
+    def test_chunk_matches_exact_original_text_and_metadata(self):
+        for chunk in (replace(self.chunks[0], text="wrong"),
+                      replace(self.chunks[0], end=9),
+                      replace(self.chunks[0], path="another.md"),
+                      replace(self.chunks[0], title="wrong title"),
+                      replace(self.chunks[0], doc_id="other")):
+            self.chunker.split_all.return_value = [chunk]
+            with self.subTest(chunk=chunk), self.assertRaises(ServiceError):
+                build_index(self.cfg, Path("knowledge"))
+        self.index_components.assert_not_called()
+
+    def test_missing_document_text_is_not_silently_ignored(self):
+        self.loader.load.return_value = [
+            self.doc, Document("extra", "Extra", "extra.md", "missing"),
+        ]
+        with self.assertRaises(ServiceError):
+            build_index(self.cfg, Path("knowledge"))
+        self.index_components.assert_not_called()
+
+    def test_oversized_chunk_is_rejected_before_embedding(self):
+        with self.assertRaises(ServiceError):
+            build_index(replace(self.cfg, max_chars=4, overlap=0), Path("knowledge"))
+        self.encoder.encode.assert_not_called()
+
+    def test_malformed_vector_shapes_and_values_are_service_errors(self):
+        for vectors in (None, [None, None], ["bad", "bad"], [(True, 0), (1, 1)],
+                        [(10 ** 1000,), (1.,)], [(1.,), ("bad",)]):
+            self.encoder.encode.return_value = vectors
+            with self.subTest(vectors=vectors), self.assertRaises(ServiceError):
+                build_index(self.cfg, Path("knowledge"))
+        self.index.replace.assert_not_called()

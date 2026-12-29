@@ -90,3 +90,33 @@ class EvaluationTests(unittest.TestCase):
         self.write_cases(case("a"))
         with self.assertRaises(ValueError):
             run_eval(self.service, self.cases, self.cases)
+
+    def test_malformed_retrieval_records_failure_and_continues(self):
+        self.write_cases(case("a"), case("b"), case("c"))
+        self.retriever.retrieve.side_effect = [[self.a], ["malformed"], [self.a]]
+        self.assertEqual(run_eval(self.service, self.cases, self.output), 3)
+        rows = self.rows()
+        self.assertEqual([row["status"] for row in rows], ["ok", "unavailable", "ok"])
+        self.assertEqual(rows[1]["retrieved_ids"], "[]")
+        self.assertEqual(rows[1]["all_sections_retrieved"], "False")
+        self.assertEqual(rows[1]["source_ids"], "[]")
+
+    def test_coverage_uses_only_evidence_eligible_for_generation(self):
+        self.write_cases(case("a"))
+        low = Hit(self.a.chunk, .1)
+        self.retriever.retrieve.return_value = [low, self.b]
+        self.generator.generate.return_value = Draft("etc [b]", ("b",))
+        run_eval(self.service, self.cases, self.output)
+        row = self.rows()[0]
+        self.assertEqual(json.loads(row["retrieved_ids"]), ["b"])
+        self.assertEqual(row["all_sections_retrieved"], "False")
+
+    def test_spreadsheet_formula_text_is_escaped(self):
+        self.write_cases(dict(case("a"), question="=1+1"))
+        assistant = Mock()
+        assistant.ask.return_value = Result("ok", "  @SUM(A1:A2)", (self.a,), 1)
+        run_eval(assistant, self.cases, self.output)
+        row = self.rows()[0]
+        self.assertEqual(row["question"], "'=1+1")
+        self.assertEqual(row["answer"], "'  @SUM(A1:A2)")
+        self.assertEqual(json.loads(row["source_ids"]), ["a"])

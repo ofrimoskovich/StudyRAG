@@ -76,3 +76,11 @@ class BootstrapTests(unittest.TestCase):
         with patch.dict(sys.modules, {"rag.generation": None}):
             with self.assertRaises(ServiceError):
                 create_service(Settings(min_score=.3))
+
+    def test_invalid_ports_credentials_and_query_strings(self):
+        for url in ("http://localhost:99999", "http://localhost:wrong",
+                    "http://user:pass@localhost", "http://@localhost",
+                    "http://localhost/?key=secret", "http://local host"):
+            with self.subTest(url=url), patch.dict(os.environ, {"OLLAMA_BASE_URL": url}, clear=True):
+                with self.assertRaises(ServiceError):
+                    load_settings()

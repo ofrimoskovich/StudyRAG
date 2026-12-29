@@ -125,3 +125,89 @@ class RagServiceTests(unittest.TestCase):
         self.assertEqual(validate_question("   שלום  ", 4), "שלום")
         with self.assertRaises(ValueError):
             validate_question("שלומך", 4)
+
+    def test_below_cutoff_cannot_reach_the_model(self):
+        self.service.cfg = replace(self.service.cfg, min_score=.8)
+        self.retriever.retrieve.return_value = [hit("low", .79)]
+        result = self.service.ask("q")
+        self.assertEqual((result.status, result.sources), ("no_evidence", ()))
+        self.generator.generate.assert_not_called()
+
+    def test_threshold_inclusive_and_top_k_applies_to_ranked_unique_hits(self):
+        self.service.cfg = replace(self.service.cfg, min_score=.8, top_k=2)
+        at_threshold, best = hit("b", .8), hit("z", .9)
+        self.retriever.retrieve.return_value = [
+            hit("low", .79), at_threshold, hit("c", .8), best, at_threshold,
+        ]
+        self.generator.generate.return_value = Draft("answer [b] [z]", ("b", "z"))
+        result = self.service.ask("q")
+        self.generator.generate.assert_called_once_with("q", [best, at_threshold])
+        self.assertEqual(result.sources, (at_threshold, best))
+
+    def test_filtered_source_cannot_be_cited(self):
+        self.service.cfg = replace(self.service.cfg, min_score=.8)
+        self.retriever.retrieve.return_value = [self.a, hit("low", .7)]
+        self.generator.generate.return_value = Draft("answer [low]", ("low",))
+        self.assertEqual(self.service.ask("q").status, "unavailable")
+
+    def test_invalid_chunks_do_not_reach_generation(self):
+        for chunk in (None, replace(self.a.chunk, chunk_id=""),
+                      replace(self.a.chunk, start=-1), replace(self.a.chunk, end=1),
+                      replace(self.a.chunk, path="/tmp/private.md"),
+                      replace(self.a.chunk, path="../private.md"),
+                      replace(self.a.chunk, path=r"C:\private.md"),
+                      replace(self.a.chunk, text="\ud800")):
+            with self.subTest(chunk=chunk):
+                self.retriever.retrieve.return_value = [Hit(chunk, .9)]
+                result = self.service.ask("q")
+                self.assertEqual((result.status, result.sources), ("unavailable", ()))
+        self.generator.generate.assert_not_called()
+
+    def test_conflicting_returned_chunks_do_not_reach_generation(self):
+        self.retriever.retrieve.return_value = [hit("a", .9), hit("a", .8)]
+        self.assertEqual(self.service.ask("q").status, "unavailable")
+        self.generator.generate.assert_not_called()
+
+    def test_invalid_similarity_no_overflow_or_prompt(self):
+        for score in (True, 2, -2, 10 ** 1000, float("inf")):
+            self.retriever.retrieve.return_value = [hit(score=score)]
+            self.assertEqual(self.service.ask("q").status, "unavailable")
+        self.generator.generate.assert_not_called()
+
+    def test_invalid_unicode_input_and_output(self):
+        for value in ("hi\x00there", "hi\ud800"):
+            self.assertEqual(self.service.ask(value).status, "invalid")
+        self.retriever.retrieve.assert_not_called()
+        self.generator.generate.return_value = Draft("bad\ud800 [a]", ("a",))
+        self.assertEqual(self.service.ask("q").status, "unavailable")
+
+    def test_parallel_questions_keep_sources_isolated(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        barrier = Barrier(2)
+
+        class ConcurrentRetriever:
+            def retrieve(self, question):
+                barrier.wait(timeout=5)
+                return [hit(question)]
+
+        class ConcurrentGenerator:
+            def generate(self, question, hits):
+                barrier.wait(timeout=5)
+                return Draft(f"answer [{question}]", (hits[0].chunk.chunk_id,))
+
+        service = RagService(Settings(), ConcurrentRetriever(), ConcurrentGenerator())
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(service.ask, ["first", "second"]))
+        self.assertEqual([result.status for result in results], ["ok", "ok"])
+        self.assertEqual([result.sources[0].chunk.chunk_id for result in results], ["first", "second"])
+
+    def test_uncaught_builtin_network_failures_are_safe(self):
+        self.retriever.retrieve.side_effect = TimeoutError("private details")
+        self.assertEqual(self.service.ask("q").status, "unavailable")
+        self.generator.generate.assert_not_called()
+        self.retriever.retrieve.side_effect = None
+        self.generator.generate.side_effect = ConnectionError("private details")
+        result = self.service.ask("q")
+        self.assertEqual((result.status, result.answer, result.sources), ("unavailable", UNAVAILABLE, ()))
