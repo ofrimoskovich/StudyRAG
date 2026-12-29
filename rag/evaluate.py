@@ -8,19 +8,20 @@ import sys
 from tempfile import NamedTemporaryFile
 
 from .bootstrap import create_service, load_settings
-from .contracts import Assistant, Hit, Retriever, ServiceError
-from .service import RagService
+from .contracts import Assistant, Hit, Retriever, ServiceError, Settings
+from .service import RagService, prepare_hits
 
 
 class RecordingRetriever:
     """Record this evaluation's results without changing the application's service."""
-    def __init__(self, delegate: Retriever):
+    def __init__(self, delegate: Retriever, cfg: Settings):
         self.delegate = delegate
+        self.cfg = cfg
         self.hits: list[Hit] = []
 
     def retrieve(self, question: str) -> list[Hit]:
         self.hits = []
-        hits = self.delegate.retrieve(question)
+        hits = prepare_hits(self.cfg, self.delegate.retrieve(question))
         self.hits = list(hits)
         return hits
 
@@ -77,6 +78,16 @@ def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _spreadsheet_safe(value: object) -> object:
+    """Prevent user/model text from being evaluated as a spreadsheet formula."""
+    if isinstance(value, str) and (
+        value.startswith(("\t", "\r", "\n"))
+        or value.lstrip().startswith(("=", "+", "-", "@"))
+    ):
+        return "'" + value
+    return value
+
+
 def run_eval(service: Assistant, cases: Path, output: Path) -> int:
     """Write one CSV row per case and return the number of rows.
 
@@ -90,7 +101,7 @@ def run_eval(service: Assistant, cases: Path, output: Path) -> int:
     cfg = None
     if isinstance(service, RagService):
         cfg = service.cfg
-        recorder = RecordingRetriever(service.retriever)
+        recorder = RecordingRetriever(service.retriever, cfg)
         service = RagService(cfg, recorder, service.generator)
 
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +144,7 @@ def run_eval(service: Assistant, cases: Path, output: Path) -> int:
                     answer_correct="",
                     sources_supported="",
                 )
-                writer.writerow(row)
+                writer.writerow({key: _spreadsheet_safe(value) for key, value in row.items()})
         temp_path.replace(output)
     finally:
         if temp_path is not None:
