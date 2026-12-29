@@ -4,12 +4,12 @@ import argparse
 from dataclasses import asdict
 from hashlib import sha256
 import json
-from math import isfinite
 from pathlib import Path
 import sys
 
 from .bootstrap import create_index_components, create_ingest_components, load_settings
-from .contracts import Chunk, ServiceError, Settings, Vector
+from .contracts import Chunk, Document, ServiceError, Settings, Vector
+from .validation import finite_number, relative_source_path, valid_text, validate_chunk
 
 
 def index_version(cfg: Settings, chunks: list[Chunk]) -> str:
@@ -25,14 +25,53 @@ def index_version(cfg: Settings, chunks: list[Chunk]) -> str:
     return sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _validate_documents(documents: list[Document]) -> dict[str, Document]:
+    if not isinstance(documents, list) or not documents:
+        raise ServiceError("Cannot build an index from an empty or malformed corpus")
+    by_id = {}
+    for doc in documents:
+        if not isinstance(doc, Document) or not all(
+            valid_text(field) for field in (doc.doc_id, doc.title, doc.text)
+        ) or not relative_source_path(doc.path):
+            raise ServiceError("Document has invalid text or source metadata")
+        if doc.doc_id in by_id:
+            raise ServiceError("Corpus contains duplicate document IDs")
+        by_id[doc.doc_id] = doc
+    return by_id
+
+
+def _validate_chunks(cfg: Settings, by_id: dict[str, Document], chunks: list[Chunk]) -> None:
+    if not isinstance(chunks, list) or not chunks:
+        raise ServiceError("Corpus must yield non-empty chunks")
+    seen_ids, covered_docs = set(), set()
+    for chunk in chunks:
+        validate_chunk(chunk)
+        if chunk.chunk_id in seen_ids:
+            raise ServiceError("Corpus contains duplicate chunk IDs")
+        doc = by_id.get(chunk.doc_id)
+        if (doc is None or chunk.title != doc.title or chunk.path != doc.path
+                or chunk.end > len(doc.text) or doc.text[chunk.start:chunk.end] != chunk.text):
+            raise ServiceError("Chunk does not match the stated document and source offsets")
+        if len(chunk.text) > cfg.max_chars:
+            raise ServiceError("Chunk exceeds the configured size")
+        seen_ids.add(chunk.chunk_id)
+        covered_docs.add(chunk.doc_id)
+    if covered_docs != by_id.keys():
+        raise ServiceError("At least one document produced no chunks")
+
+
 def _validate_vectors(vectors: list[Vector], expected_count: int) -> None:
-    if len(vectors) != expected_count:
+    if not isinstance(vectors, list) or len(vectors) != expected_count:
         raise ServiceError("Embedding count does not match the number of chunks")
-    dimensions = len(vectors[0]) if vectors else 0
-    if dimensions == 0:
-        raise ServiceError("Encoder returned empty vectors")
+    first = vectors[0] if vectors else ()
+    if not isinstance(first, (tuple, list)) or not first:
+        raise ServiceError("Encoder returned empty or malformed vectors")
+    dimensions = len(first)
     for vector in vectors:
-        if len(vector) != dimensions or not all(isfinite(value) for value in vector) or not any(vector):
+        if (
+            not isinstance(vector, (tuple, list)) or len(vector) != dimensions
+            or not all(finite_number(value) for value in vector) or not any(vector)
+        ):
             raise ServiceError("Encoder returned an inconsistent, non-finite or zero vector")
 
 
@@ -41,13 +80,9 @@ def build_index(cfg: Settings, root: Path) -> int:
     loader, chunker = create_ingest_components(cfg, root)
     try:
         documents = loader.load()
-        if not documents:
-            raise ServiceError("Cannot build an index from an empty corpus")
+        by_id = _validate_documents(documents)
         chunks = chunker.split_all(documents)
-        if not chunks or any(not chunk.text.strip() for chunk in chunks):
-            raise ServiceError("Corpus must yield non-empty chunks")
-        if len({chunk.chunk_id for chunk in chunks}) != len(chunks):
-            raise ServiceError("Corpus contains duplicate chunk IDs")
+        _validate_chunks(cfg, by_id, chunks)
         version = index_version(cfg, chunks)
         encoder, index = create_index_components(cfg)
         vectors = encoder.encode([chunk.text for chunk in chunks])
