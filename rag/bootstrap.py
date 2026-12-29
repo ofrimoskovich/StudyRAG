@@ -36,8 +36,15 @@ def _validate_settings(cfg: Settings, *, serving: bool = False) -> None:
     if not all(value.strip() for value in (cfg.embed_model, cfg.chat_model, cfg.db_path)):
         raise ValueError("model names and DB_PATH cannot be empty")
     url = urlsplit(cfg.base_url)
-    if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password:
-        raise ValueError("OLLAMA_BASE_URL must be an HTTP(S) address without credentials")
+    # Accessing port validates malformed and out-of-range numeric port strings.
+    _ = url.port
+    if any(char.isspace() for char in cfg.base_url):
+        raise ValueError("OLLAMA_BASE_URL cannot contain whitespace")
+    if (
+        url.scheme not in {"http", "https"} or not url.hostname
+        or url.username is not None or url.password is not None or url.query or url.fragment
+    ):
+        raise ValueError("OLLAMA_BASE_URL must be an HTTP(S) address without credentials, query or fragment")
     if cfg.max_chars <= 0 or not 0 <= cfg.overlap < cfg.max_chars:
         raise ValueError("require MAX_CHARS > CHUNK_OVERLAP >= 0")
     if min(cfg.top_k, cfg.timeout_s, cfg.max_question) <= 0:
@@ -56,7 +63,7 @@ def create_index_components(cfg: Settings) -> tuple[Encoder, Index]:
         from .encoder import OllamaEncoder
         from .index import ChromaIndex
         return OllamaEncoder(cfg), ChromaIndex(cfg)
-    except (ImportError, ValueError, OSError) as exc:
+    except (ImportError, ValueError, TypeError, OSError) as exc:
         raise ServiceError("Cannot initialize encoder/index; check installation and configuration") from exc
 
 
@@ -66,7 +73,7 @@ def create_ingest_components(cfg: Settings, root: Path):
         _validate_settings(cfg)
         from .ingest import Chunker, CorpusLoader
         return CorpusLoader(root), Chunker(cfg.max_chars, cfg.overlap)
-    except (ImportError, ValueError, OSError) as exc:
+    except (ImportError, ValueError, TypeError, OSError) as exc:
         raise ServiceError("Cannot initialize the corpus loader and chunker") from exc
 
 
@@ -78,5 +85,5 @@ def create_service(cfg: Settings) -> RagService:
         from .retrieval import VectorRetriever
         encoder, index = create_index_components(cfg)
         return RagService(cfg, VectorRetriever(cfg, encoder, index), OllamaGenerator(cfg))
-    except (ImportError, ValueError, OSError) as exc:
+    except (ImportError, ValueError, TypeError, OSError) as exc:
         raise ServiceError("Cannot initialize StudyRAG; check dependencies, index and MIN_SCORE") from exc
