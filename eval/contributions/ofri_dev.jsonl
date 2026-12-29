@@ -1,0 +1,2 @@
+{"id":"OF-D01","question":"מה מודד מדד Precision באחזור מידע?","answerable":true,"expected_sections":[["metrics","Precision"]],"required_facts":["Precision הוא היחס בין מספר המסמכים הרלוונטיים שהוחזרו לבין מספר המסמכים שהוחזרו."],"author":"Ofri"}
+{"id":"OF-D02","question":"מה שמו של המרצה האחראי על הקורס השנה?","answerable":false,"expected_sections":[],"required_facts":[],"author":"Ofri"}
